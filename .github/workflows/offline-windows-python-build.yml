@@ -15,8 +15,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $script = Join-Path $env:RUNNER_TEMP 'Invoke-OfflinePythonBuild.ps1'
-          $url = 'https://raw.githubusercontent.com/rallyxevo/windows-toolchain-preflight/811707bf61fece05ff676e1dfb1b8f146fa6fce6/Invoke-OfflinePythonBuild.ps1'
-          & "$env:SystemRoot/System32/curl.exe" --fail --silent --show-error --proto '=https' --max-time 20 --max-filesize 16365 --output $script $url
-          if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $script).Length -ne 16365) { throw 'Build controller transfer failed.' }
-          if ((Get-FileHash -LiteralPath $script -Algorithm SHA256).Hash -ne 'da676fdf611b200d7d7811a712583f2cb746c658b06f8f3aeab8bdd65bc6cadc') { throw 'Build controller digest mismatch.' }
+          $url = 'https://raw.githubusercontent.com/rallyxevo/windows-toolchain-preflight/00ddca37dd164a442843193d225967019229bdf2/Invoke-OfflinePythonBuild.ps1'
+          & "$env:SystemRoot/System32/curl.exe" --fail --silent --show-error --proto '=https' --max-time 20 --max-filesize 17438 --output $script $url
+          if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $script).Length -ne 17438) { throw 'Build controller transfer failed.' }
+          if ((Get-FileHash -LiteralPath $script -Algorithm SHA256).Hash -ne 'ccf034d179fdccc0800d5a98f6ac43b23b61e89b82339b57f2a7d172f0aed1f0') { throw 'Build controller digest mismatch.' }
           & $script
