@@ -23,7 +23,7 @@ function Invoke-TcpProbe {
     $socket = [Net.Sockets.TcpClient]::new($remote.AddressFamily)
     $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(4))
     try {
-        $socket.ConnectAsync($remote, 443, $deadline.Token).AsTask().GetAwaiter().GetResult()
+        $null = $socket.ConnectAsync($remote, 443, $deadline.Token).AsTask().GetAwaiter().GetResult()
         'Reachable'
     } catch [Net.Sockets.SocketException], [OperationCanceledException] {
         'Blocked'
