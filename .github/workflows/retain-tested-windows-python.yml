@@ -1,0 +1,59 @@
+name: Retain tested Windows Python runtime
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  compatibility:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - name: Build, package, and test a pinned runtime offline
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = 'https://raw.githubusercontent.com/rallyxevo/windows-toolchain-preflight/857ead0026c62e34a9405a9878ed6e3e9c831d17'
+          function Get-CheckedScript([string]$Name,[int]$Bytes,[string]$Digest) {
+            $destination = Join-Path $env:RUNNER_TEMP $Name
+            & "$env:SystemRoot/System32/curl.exe" --fail --silent --show-error --proto '=https' --max-time 20 --max-filesize $Bytes --output $destination "$source/$Name"
+            if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $destination).Length -ne $Bytes) { throw "Transfer failed for $Name." }
+            if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $Digest) { throw "Digest failed for $Name." }
+          }
+          Get-CheckedScript 'Test-PortablePython.py' 6479 'ae1f46aa1994e293d7881530f51db83b944f8379486318b64fcc699cfc26796c'
+          Get-CheckedScript 'Test-PortablePython.ps1' 4982 '74e2530de900043d4bc13250199c03ec391daac1a722df6c5e37a46a5f461b19'
+          Get-CheckedScript 'Invoke-OfflinePythonBuild.ps1' 20157 '626efb13fd90fc4987c0923f7a4720b1d5ec0f8a17d01d232cf1531b5defb519'
+          & (Join-Path $env:RUNNER_TEMP 'Invoke-OfflinePythonBuild.ps1') -Compatibility | Tee-Object -Variable results
+          $packageReceipt = @($results | Where-Object { $_ -match '^\{"compatibilityPackageBytes":' })
+          if ($packageReceipt.Count -ne 1 -or $results -notcontains 'ISOLATED_WINDOWS_COMPATIBILITY_PASS' -or $results -notcontains 'COMPATIBILITY_NETWORK_DENY_RECHECKED') { throw 'Missing completed package and isolation checks.' }
+          $expected = $packageReceipt[0] | ConvertFrom-Json
+          $sourceDir = Join-Path $env:SystemDrive "\python-build-$env:GITHUB_RUN_ID"
+          $package = Join-Path $sourceDir 'Python-3.12.14/isolated-compatibility/python312-compatibility.zip'
+          $payload = [IO.File]::ReadAllBytes($package)
+          $plaintextHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($payload)).ToLowerInvariant()
+          if ($payload.Length -ne $expected.compatibilityPackageBytes -or $payload.Length -gt 12000000 -or $plaintextHash -cne $expected.sha256) { throw 'Retained bytes differ from the tested package or exceed the transfer limit.' }
+          $certificateBytes = [Convert]::FromBase64String('MIIDwTCCAimgAwIBAgIJAJ/b9nBAMsEBMA0GCSqGSIb3DQEBCwUAMCAxHjAcBgNVBAMTFUxvY2FsIHJ1bnRpbWUgaGFuZG9mZjAeFw0yNjEyMDQwMzU3MzNaFw0yNjEyMDYwNDAyMzNaMCAxHjAcBgNVBAMTFUxvY2FsIHJ1bnRpbWUgaGFuZG9mZjCCAaIwDQYJKoZIhvcNAQEBBQADggGPADCCAYoCggGBANF9A3WPbg43hdhmpx8e7EiiiHfQq4889tnz+5nN7Y72gkYaBnZerKzKrrtLLGGRwbtH90mr/3pNVOsuJl0a57NrtbzBJOB2EBf7yqHy6L5OtnoiWCAYMx5Aut+Olg1sbWaj/mFGPpjBXAGa1qp+g3HJQDUNmeIsHpbQEiiRO5jN1KvzCXhyb6MSAFu/XIVa+0PB+70cKnjtFlqnNLTmDWFgheVrgqW1M73Ci6OWqY89g8z2dhZREoj9jMv+60VgpT+teXrbIP4mVB6uDvao1E+nFuGodIOOF8jeO9ya9Qem06V9/o+E7N44n6uoEI6dMbYj++HZFrogt1ps/BMM6kJgfyPLd6VZKqGRl3vdEyuVzrLm9zdUYZ71HkzanG3XAS252mcRBu9IH/QkkxoT1UQCDx7PckatwcxLJ8hwyI1A4braWjDhFYRvrwpdrMrj1op8aLmxfuKmTWVmjv6pVUX3PFX9tkaBavCQGgHHlzaIOuAGg8yenbTQZjvbVFRjFQIDAQABMA0GCSqGSIb3DQEBCwUAA4IBgQCHhDsWekN3bYw8lvW2xIK7uaxHjRHjUlHLxGFMqsvd7JEyoVTazD7Ctt7jVq89hukhHAQoweZ7LsE/YDdWZtPm1uin399jmGlcfdgGmyXoGdpFlmi7GLs7Y3bYgh7VjdTaswkG+xneDHvXmQuobZ7lGK/Ipm6eYC1dp9lpVX1AD56B9SyLUTHtDZcaawMKHSbw70Yc3YAcwAdW0xaqEweb41u5k/x0rlhbAjI7G2YQtwosUtFVhdMUnevejkmVxAY205fY/P7yEn9FEXzHRr1dAE8ss8oK57SNSnrSwP7Ab4nIV9FNJQpCRwzNpZRfsyH3X5uPRh5OAYuzui7oz1QzIGC8FBdpL6a+nkalFaWJManuzXfATEnyEiCiw6dSaN4sbCrv5Z38Ddzi2GuxMK9g1Aw1RjsWDw6ddUgdYPUXNelDq6MmLrNbCXpsTNeLj83v/U1MxRHh0aB13KB+4yBQaZIlx7N/BTF+hHzvx5u4Z9IKGvh4/P057ep1Oj2GnvE=')
+          if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($certificateBytes)).ToLowerInvariant() -cne 'c63af5b1cbbe1284fa83a8fef9aa9963be6ae7f4d97bfc75f3c8ae5436f6a244') { throw 'Transfer recipient fingerprint mismatch.' }
+          $certificate = [Security.Cryptography.X509Certificates.X509CertificateLoader]::LoadCertificate($certificateBytes)
+          try {
+            if ($certificate.HasPrivateKey) { throw 'The workflow may only receive a public certificate.' }
+            $info = [Security.Cryptography.Pkcs.ContentInfo]::new($payload)
+            $aes = [Security.Cryptography.Pkcs.AlgorithmIdentifier]::new([Security.Cryptography.Oid]::new('2.16.840.1.101.3.4.1.42'))
+            $envelope = [Security.Cryptography.Pkcs.EnvelopedCms]::new($info, $aes)
+            $recipient = [Security.Cryptography.Pkcs.CmsRecipient]::new($certificate, [Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+            $envelope.Encrypt($recipient)
+            $sealed = $envelope.Encode()
+          } finally { $certificate.Dispose() }
+          if ($sealed.Length -gt 12100000) { throw 'Encrypted transfer exceeded the size limit.' }
+          $target = Join-Path $env:RUNNER_TEMP 'tested-runtime-transfer.p7m'
+          [IO.File]::WriteAllBytes($target, $sealed)
+          [ordered]@{ packageSha256=$plaintextHash; packageBytes=$payload.Length; sealedSha256=(Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant(); sealedBytes=$sealed.Length } | ConvertTo-Json -Compress
+      - name: Upload one encrypted transfer for local retrieval
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: tested-runtime-encrypted-transfer
+          path: ${{ runner.temp }}/tested-runtime-transfer.p7m
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
