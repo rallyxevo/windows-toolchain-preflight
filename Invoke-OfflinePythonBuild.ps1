@@ -5,7 +5,8 @@ param(
     [string]$ExpectedSid,
     [string]$MSBuild,
     [string]$Bootstrap,
-    [string]$ProbeAddress
+    [string]$ProbeAddress,
+    [switch]$Compatibility
 )
 
 $ErrorActionPreference = 'Stop'
@@ -93,6 +94,11 @@ if ($Operation -ne 'Stage') {
     $copiedDll = Join-Path $out 'libffi-8.dll'
     if ((Get-FileHash -LiteralPath $copiedDll).Hash -ne 'eff52743773eb550fcc6ce3efc37c85724502233b6b002a35496d828bd7b280a') { throw 'Build copied different libffi DLL bytes.' }
     Write-Output 'COMPILATION_PASS_OUTPUT_INVENTORIED'
+    if ($Compatibility) {
+        & (Join-Path $Root 'Test-PortablePython.ps1') -Source $source -Native $out
+        if ((Invoke-TcpProbe) -cne 'Blocked') { throw 'Build account could reach the probe after the compatibility test.' }
+        Write-Output 'COMPATIBILITY_NETWORK_DENY_RECHECKED'
+    }
     exit 0
 }
 
@@ -215,6 +221,11 @@ $null = New-Item -ItemType Directory -Path $Root
 $null = New-Item -ItemType Directory -Path (Join-Path $Root 'empty-props'), (Join-Path $Root 'temp')
 $localScript = Join-Path $Root 'Invoke-OfflinePythonBuild.ps1'
 Copy-Item -LiteralPath $PSCommandPath -Destination $localScript
+if ($Compatibility) {
+    foreach ($fixture in @('Test-PortablePython.ps1','Test-PortablePython.py')) {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $fixture) -Destination (Join-Path $Root $fixture)
+    }
+}
 $archive = Join-Path $Root 'Python-3.12.14.tar.xz'
 Get-PinnedFile 'https://www.python.org/ftp/python/3.12.14/Python-3.12.14.tar.xz' $archive 20820300 '5c8462af5790baf43a321a1559dbe0db06d1be4300fb85fb53c40060668e548a'
 Expand-PinnedArchive $archive $Root
@@ -280,6 +291,7 @@ function Invoke-AsBuilder([string]$Mode, [int]$TimeoutMs) {
     $start.Environment['TMP'] = Join-Path $Root 'temp'
     $start.Environment['TEMP'] = $start.Environment['TMP']
     foreach ($argument in @('-NoLogo','-NoProfile','-NonInteractive','-File',$localScript,'-Operation',$Mode,'-Root',$Root,'-ExpectedSid',$account.SID.Value,'-MSBuild',$MSBuild,'-Bootstrap',$Bootstrap,'-ProbeAddress',$ip.IPAddressToString)) { $start.ArgumentList.Add($argument) }
+    if ($Compatibility -and $Mode -eq 'Build') { $start.ArgumentList.Add('-Compatibility') }
     $child = [Diagnostics.Process]::Start($start)
     try {
         $stdout = $child.StandardOutput.ReadToEndAsync()
