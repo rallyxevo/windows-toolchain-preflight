@@ -114,25 +114,61 @@ function Get-PinnedFile([string]$Url, [string]$File, [long]$Bytes, [string]$Sha2
     Write-Output "STAGED: $leaf"
 }
 
-function Expand-PinnedArchive([string]$File, [string]$Destination) {
-    # The pinned archives were reviewed for member bounds and Windows paths.
-    # Bound extractor time separately from the workflow and do not start a
-    # build when the extractor is still running or only partly finished.
-    $leaf = [IO.Path]::GetFileName($File)
-    Write-Output "EXTRACTING: $leaf"
-    $start = [Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = "$env:SystemRoot/System32/tar.exe"
-    $start.UseShellExecute = $false
-    foreach ($argument in @('-xf', $File, '-C', $Destination)) { $start.ArgumentList.Add($argument) }
-    $process = [Diagnostics.Process]::Start($start)
+function Invoke-StagingProcess([Diagnostics.ProcessStartInfo]$Start, [int]$TimeoutMs, [string]$Label) {
+    $Start.UseShellExecute = $false
+    $process = [Diagnostics.Process]::Start($Start)
     try {
-        if (!$process.WaitForExit(120000)) {
+        if (!$process.WaitForExit($TimeoutMs)) {
             $process.Kill($true)
             $process.WaitForExit()
-            throw "Extraction timed out: $leaf."
+            throw "Timed out: $Label."
         }
-        if ($process.ExitCode -ne 0) { throw "Extraction failed for ${leaf}: $($process.ExitCode)." }
+        if ($process.ExitCode -ne 0) { throw "Failed ${Label}: $($process.ExitCode)." }
     } finally { $process.Dispose() }
+}
+
+function Expand-PinnedArchive([string]$File, [string]$Destination) {
+    # All archives must match the reviewed digests before reaching this helper.
+    $leaf = [IO.Path]::GetFileName($File)
+    if ($leaf -ceq 'Python-3.12.14.tar.xz') {
+        $sevenZip = Get-Item -LiteralPath (Join-Path $env:ProgramFiles '7-Zip/7z.exe')
+        $hash = (Get-FileHash -LiteralPath $sevenZip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        Write-Output "XZ_TOOL: 7-Zip $($sevenZip.VersionInfo.FileVersion) sha256=$hash"
+        Write-Output "DECOMPRESSING_XZ: $leaf"
+        $unpack = [Diagnostics.ProcessStartInfo]::new()
+        $unpack.FileName = $sevenZip.FullName
+        foreach ($argument in @('x', '-y', '-bd', '-bso0', '-bsp0', "-o$Destination", $File)) { $unpack.ArgumentList.Add($argument) }
+        Invoke-StagingProcess $unpack 60000 "7-Zip decompression of $leaf"
+        $File = Join-Path $Destination 'Python-3.12.14.tar'
+        if ((Get-Item -LiteralPath $File).Length -ne 105410560) { throw 'Unexpected decompressed tar size.' }
+        Assert-Hash $File '7bb4cd4ce5d42da636e894099a22011ad138f82abeebf127dce3b68849f96798'
+        Write-Output 'VERIFIED_UNCOMPRESSED_TAR'
+    }
+
+    Write-Output "EXTRACTING_WITH_DOTNET: $leaf"
+    $extract = [Diagnostics.ProcessStartInfo]::new()
+    $extract.FileName = Join-Path $PSHOME 'pwsh.exe'
+    $extract.Environment['NEXUS_ARCHIVE_FILE'] = $File
+    $extract.Environment['NEXUS_ARCHIVE_DESTINATION'] = $Destination
+    $program = @'
+$ErrorActionPreference = 'Stop'
+$file = $env:NEXUS_ARCHIVE_FILE
+$destination = $env:NEXUS_ARCHIVE_DESTINATION
+switch ([IO.Path]::GetExtension($file)) {
+    '.tar' { [System.Formats.Tar.TarFile]::ExtractToDirectory($file, $destination, $false) }
+    '.zip' { [IO.Compression.ZipFile]::ExtractToDirectory($file, $destination, $false) }
+    default { throw 'Unreviewed archive format.' }
+}
+'@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($program))
+    foreach ($argument in @('-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)) { $extract.ArgumentList.Add($argument) }
+    Invoke-StagingProcess $extract 120000 ".NET archive extraction of $leaf"
+
+    if ($leaf -ceq 'Python-3.12.14.tar.xz') {
+        $source = Join-Path $Destination 'Python-3.12.14'
+        if (@(Get-ChildItem -LiteralPath $source -Recurse -File -Force).Count -ne 4577) { throw 'Unexpected extracted CPython file count.' }
+        Assert-Hash (Join-Path $source 'PCbuild/pcbuild.proj') '9d5ac69a9e22c7d83134858c8227c33443292292e1491212a21ae1286687f850'
+    }
     Write-Output "EXTRACTED: $leaf"
 }
 
