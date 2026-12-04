@@ -106,9 +106,34 @@ function Assert-Hash([string]$File, [string]$Sha256) {
 }
 
 function Get-PinnedFile([string]$Url, [string]$File, [long]$Bytes, [string]$Sha256) {
+    $leaf = [IO.Path]::GetFileName($File)
+    Write-Output "STAGING: $leaf"
     & "$env:SystemRoot/System32/curl.exe" --fail --silent --show-error --proto '=https' --max-time 45 --max-filesize $Bytes --output $File $Url
-    if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $File).Length -ne $Bytes) { throw "Unable to stage $([IO.Path]::GetFileName($File))." }
+    if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $File).Length -ne $Bytes) { throw "Unable to stage $leaf." }
     Assert-Hash $File $Sha256
+    Write-Output "STAGED: $leaf"
+}
+
+function Expand-PinnedArchive([string]$File, [string]$Destination) {
+    # The pinned archives were reviewed for member bounds and Windows paths.
+    # Bound extractor time separately from the workflow and do not start a
+    # build when the extractor is still running or only partly finished.
+    $leaf = [IO.Path]::GetFileName($File)
+    Write-Output "EXTRACTING: $leaf"
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = "$env:SystemRoot/System32/tar.exe"
+    $start.UseShellExecute = $false
+    foreach ($argument in @('-xf', $File, '-C', $Destination)) { $start.ArgumentList.Add($argument) }
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        if (!$process.WaitForExit(120000)) {
+            $process.Kill($true)
+            $process.WaitForExit()
+            throw "Extraction timed out: $leaf."
+        }
+        if ($process.ExitCode -ne 0) { throw "Extraction failed for ${leaf}: $($process.ExitCode)." }
+    } finally { $process.Dispose() }
+    Write-Output "EXTRACTED: $leaf"
 }
 
 $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
@@ -148,6 +173,7 @@ foreach ($pin in $bootstrapPins.GetEnumerator()) {
     [ordered]@{bootstrap = $pin.Key; version = $file.VersionInfo.ProductVersion; sha256 = $pin.Value} | ConvertTo-Json -Compress
 }
 
+Write-Output 'CREATING_SCRATCH_WORKSPACE'
 $Root = Join-Path $env:SystemDrive "\python-build-$env:GITHUB_RUN_ID"
 $null = New-Item -ItemType Directory -Path $Root
 $null = New-Item -ItemType Directory -Path (Join-Path $Root 'empty-props'), (Join-Path $Root 'temp')
@@ -155,8 +181,7 @@ $localScript = Join-Path $Root 'Invoke-OfflinePythonBuild.ps1'
 Copy-Item -LiteralPath $PSCommandPath -Destination $localScript
 $archive = Join-Path $Root 'Python-3.12.14.tar.xz'
 Get-PinnedFile 'https://www.python.org/ftp/python/3.12.14/Python-3.12.14.tar.xz' $archive 20820300 '5c8462af5790baf43a321a1559dbe0db06d1be4300fb85fb53c40060668e548a'
-& "$env:SystemRoot/System32/tar.exe" -xf $archive -C $Root
-if ($LASTEXITCODE -ne 0) { throw 'Pinned CPython archive extraction failed.' }
+Expand-PinnedArchive $archive $Root
 $sourcePath = Join-Path $Root 'Python-3.12.14'
 $externals = Join-Path $sourcePath 'externals'
 $null = New-Item -ItemType Directory -Path $externals
@@ -170,7 +195,7 @@ $archives = @(
 foreach ($item in $archives) {
     $zip = Join-Path $Root "$($item[0]).zip"
     Get-PinnedFile "https://codeload.github.com/python/cpython-source-deps/zip/$($item[1])" $zip $item[2] $item[3]
-    [IO.Compression.ZipFile]::ExtractToDirectory($zip, $externals)
+    Expand-PinnedArchive $zip $externals
     Rename-Item -LiteralPath (Join-Path $externals "cpython-source-deps-$($item[1])") -NewName $item[0]
 }
 $ffi = Join-Path $externals 'libffi-3.4.4'
@@ -185,6 +210,7 @@ $binaryFiles = @(
 )
 $base = 'https://raw.githubusercontent.com/python/cpython-bin-deps/94cb9a1c7feb608adf2b9f8fe2dbd6925ffbf90d'
 foreach ($item in $binaryFiles) { Get-PinnedFile "$base/$($item[0])" (Join-Path $ffi $item[0]) $item[1] $item[2] }
+Write-Output 'VERIFYING_PINNED_LIBFFI_SIGNER'
 $dllSignature = Get-AuthenticodeSignature -LiteralPath (Join-Path $ffi 'amd64/libffi-8.dll')
 if ($dllSignature.Status -ne 'Valid' -or $dllSignature.SignerCertificate.Thumbprint -cne '36168EE17C1A240517388540C903BB6717DD2563') { throw 'Pinned Python Software Foundation libffi signature failed.' }
 Write-Output 'PINNED_INPUTS_STAGED'
