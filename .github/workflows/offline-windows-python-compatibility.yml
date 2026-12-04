@@ -1,0 +1,27 @@
+name: Offline Windows Python compatibility
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  compatibility:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - name: Build, package, and test a pinned runtime offline
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = 'https://raw.githubusercontent.com/rallyxevo/windows-toolchain-preflight/857ead0026c62e34a9405a9878ed6e3e9c831d17'
+          function Get-CheckedScript([string]$Name,[int]$Bytes,[string]$Digest) {
+            $destination = Join-Path $env:RUNNER_TEMP $Name
+            & "$env:SystemRoot/System32/curl.exe" --fail --silent --show-error --proto '=https' --max-time 20 --max-filesize $Bytes --output $destination "$source/$Name"
+            if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $destination).Length -ne $Bytes) { throw "Transfer failed for $Name." }
+            if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $Digest) { throw "Digest failed for $Name." }
+          }
+          Get-CheckedScript 'Test-PortablePython.py' 6479 'ae1f46aa1994e293d7881530f51db83b944f8379486318b64fcc699cfc26796c'
+          Get-CheckedScript 'Test-PortablePython.ps1' 4982 '74e2530de900043d4bc13250199c03ec391daac1a722df6c5e37a46a5f461b19'
+          Get-CheckedScript 'Invoke-OfflinePythonBuild.ps1' 20157 '626efb13fd90fc4987c0923f7a4720b1d5ec0f8a17d01d232cf1531b5defb519'
+          & (Join-Path $env:RUNNER_TEMP 'Invoke-OfflinePythonBuild.ps1') -Compatibility
