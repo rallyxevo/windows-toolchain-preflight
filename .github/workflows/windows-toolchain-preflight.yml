@@ -1,0 +1,77 @@
+name: Windows toolchain preflight
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  inventory:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Inventory MSVC, MSBuild, and Windows SDK
+        shell: pwsh
+        run: |
+          # Read-only inventory for a standard GitHub-hosted Windows x64 job.
+          # This does not install dependencies, compile Python, or read project files.
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+              throw 'The toolchain inventory requires a GitHub-hosted Windows x64 runner.'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:ImageVersion)) {
+              throw 'The runner image version is unavailable.'
+          }
+
+          $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          $vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio/Installer/vswhere.exe'
+
+          function Get-FileEvidence([string]$Path) {
+              $file = Get-Item -LiteralPath $Path
+              [ordered]@{
+                  name = $file.Name
+                  fileVersion = $file.VersionInfo.FileVersion
+                  sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              }
+          }
+
+          $discovery = Get-FileEvidence $vswhere
+          if ((Get-AuthenticodeSignature -LiteralPath $vswhere).Status -ne 'Valid') {
+              throw 'The Visual Studio discovery executable did not pass Windows signature validation.'
+          }
+          $componentIds = @('Microsoft.VisualStudio.Component.VC.Tools.x86.x64', 'Microsoft.VisualStudio.Component.Windows11SDK.22621')
+          $instances = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires @componentIds -format json
+          if ($LASTEXITCODE -ne 0) {
+              throw 'Visual Studio toolchain inventory failed.'
+          }
+          $instance = ($instances | ConvertFrom-Json) | Select-Object -First 1
+          if (-not $instance.installationPath) {
+              throw 'Visual Studio 2022 x64 with Windows SDK 10.0.22621.0 was not found.'
+          }
+
+          $vsPath = $instance.installationPath
+          $toolsVersionFile = Join-Path $vsPath 'VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt'
+          $toolsVersion = (Get-Content -LiteralPath $toolsVersionFile -Raw).Trim()
+          if ($toolsVersion -notmatch '^14\.(3\d|4\d)\.\d+$') {
+              throw 'The default C++ toolchain does not match the expected v143 version family.'
+          }
+          $toolPath = Join-Path $vsPath "VC/Tools/MSVC/$toolsVersion/bin/Hostx64/x64"
+          $sdkPath = Join-Path $programFilesX86 'Windows Kits/10'
+          $sdkVersion = '10.0.22621.0'
+
+          [ordered]@{
+              image = $env:ImageVersion
+              osBuild = [Environment]::OSVersion.Version.ToString()
+              visualStudio = $instance.installationVersion
+              msvc = $toolsVersion
+              sdk = $sdkVersion
+              files = @(
+                  $discovery
+                  (Get-FileEvidence (Join-Path $vsPath 'MSBuild/Current/Bin/amd64/MSBuild.exe'))
+                  (Get-FileEvidence (Join-Path $toolPath 'cl.exe'))
+                  (Get-FileEvidence (Join-Path $toolPath 'link.exe'))
+                  (Get-FileEvidence (Join-Path $sdkPath "Include/$sdkVersion/um/Windows.h"))
+                  (Get-FileEvidence (Join-Path $sdkPath "Lib/$sdkVersion/um/x64/kernel32.lib"))
+              )
+          } | ConvertTo-Json -Depth 4
