@@ -25,8 +25,9 @@ jobs:
           Get-CheckedScript 'Test-PortablePython.ps1' 4982 '74e2530de900043d4bc13250199c03ec391daac1a722df6c5e37a46a5f461b19'
           Get-CheckedScript 'Invoke-OfflinePythonBuild.ps1' 20157 '626efb13fd90fc4987c0923f7a4720b1d5ec0f8a17d01d232cf1531b5defb519'
           & (Join-Path $env:RUNNER_TEMP 'Invoke-OfflinePythonBuild.ps1') -Compatibility | Tee-Object -Variable results
-          $packageReceipt = @($results | Where-Object { $_ -match '^\{"compatibilityPackageBytes":' })
-          if ($packageReceipt.Count -ne 1 -or $results -notcontains 'ISOLATED_WINDOWS_COMPATIBILITY_PASS' -or $results -notcontains 'COMPATIBILITY_NETWORK_DENY_RECHECKED') { throw 'Missing completed package and isolation checks.' }
+          $statusLines = @($results | ForEach-Object { ([string]$_) -split '\r?\n' })
+          $packageReceipt = @($statusLines | Where-Object { $_ -match '^\{"compatibilityPackageBytes":' })
+          if ($packageReceipt.Count -ne 1 -or $statusLines -cnotcontains 'ISOLATED_WINDOWS_COMPATIBILITY_PASS' -or $statusLines -cnotcontains 'COMPATIBILITY_NETWORK_DENY_RECHECKED') { throw 'Missing completed package and isolation checks.' }
           $expected = $packageReceipt[0] | ConvertFrom-Json
           $sourceDir = Join-Path $env:SystemDrive "\python-build-$env:GITHUB_RUN_ID"
           $package = Join-Path $sourceDir 'Python-3.12.14/isolated-compatibility/python312-compatibility.zip'
