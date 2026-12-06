@@ -1,0 +1,191 @@
+name: NM08 OneCore installed archive inventory
+
+'on':
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  inventory:
+    name: Inspect one installed SDK archive
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Report exact OneCore import evidence
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+
+          function Read-ShortImportString {
+              param([byte[]]$Bytes, [ref]$Offset, [int]$End)
+
+              $start = [int]$Offset.Value
+              $next = $start
+              while ($next -lt $End -and $Bytes[$next] -ne 0) {
+                  if ($Bytes[$next] -lt 0x21 -or $Bytes[$next] -gt 0x7e) {
+                      throw 'Invalid import string'
+                  }
+                  $next++
+              }
+              if ($next -eq $End -or $next -eq $start) {
+                  throw 'Missing import string or terminator'
+              }
+              $Offset.Value = $next + 1
+              [Text.Encoding]::ASCII.GetString($Bytes, $start, $next - $start)
+          }
+
+          function Read-CompareObjectHandlesImport {
+              param([byte[]]$Bytes)
+
+              $ascii = [Text.Encoding]::ASCII
+              if ($ascii.GetString($Bytes, 0, 8) -cne "!<arch>`n") {
+                  throw 'Invalid archive magic'
+              }
+
+              $offset = 8
+              $found = $false
+              while ($offset -lt $Bytes.Length) {
+                  if ($Bytes.Length - $offset -lt 60 -or
+                      $Bytes[$offset + 58] -ne 0x60 -or $Bytes[$offset + 59] -ne 0x0a) {
+                      throw 'Invalid archive member header'
+                  }
+                  $name = $ascii.GetString($Bytes, $offset, 16).TrimEnd(' ')
+                  $sizeText = $ascii.GetString($Bytes, $offset + 48, 10)
+                  $size = 0
+                  $payload = $offset + 60
+                  if ($sizeText -cnotmatch '^[0-9]+ *$' -or
+                      -not [int]::TryParse($sizeText, [ref]$size) -or
+                      $size -gt $Bytes.Length - $payload) {
+                      throw 'Invalid archive member length'
+                  }
+                  $end = $payload + $size
+                  $offset = $end
+                  if (($size -band 1) -eq 1) {
+                      if ($offset -eq $Bytes.Length -or $Bytes[$offset] -ne 0x0a) {
+                          throw 'Invalid archive member padding'
+                      }
+                      $offset++
+                  }
+                  if ($name -in @('/', '//', '/SYM64/')) {
+                      continue
+                  }
+                  if ($size -lt 4 -or [BitConverter]::ToUInt16($Bytes, $payload) -ne 0 -or
+                      [BitConverter]::ToUInt16($Bytes, $payload + 2) -ne 0xffff) {
+                      continue
+                  }
+                  if ($size -lt 20 -or [BitConverter]::ToUInt16($Bytes, $payload + 4) -ne 0 -or
+                      [BitConverter]::ToUInt32($Bytes, $payload + 12) -ne ($size - 20)) {
+                      throw 'Unsupported import member header'
+                  }
+                  $flags = [BitConverter]::ToUInt16($Bytes, $payload + 18)
+                  $importType = $flags -band 3
+                  $nameType = ($flags -shr 2) -band 7
+                  if (($flags -shr 5) -ne 0 -or $importType -gt 2 -or $nameType -gt 4) {
+                      throw 'Unsupported import member flags'
+                  }
+                  $cursor = $payload + 20
+                  $symbol = Read-ShortImportString $Bytes ([ref]$cursor) $end
+                  $dll = Read-ShortImportString $Bytes ([ref]$cursor) $end
+                  if ($nameType -eq 4) {
+                      $null = Read-ShortImportString $Bytes ([ref]$cursor) $end
+                  }
+                  if ($cursor -ne $end) {
+                      throw 'Unexpected import member data'
+                  }
+                  if ($symbol -cne 'CompareObjectHandles') {
+                      continue
+                  }
+                  if ($found -or [BitConverter]::ToUInt16($Bytes, $payload + 6) -ne 0x8664 -or
+                      $importType -ne 0 -or $nameType -notin @(1, 2, 3) -or
+                      $dll -ine 'api-ms-win-core-handle-l1-1-0.dll') {
+                      throw 'Unexpected or ambiguous target import'
+                  }
+                  $found = $true
+              }
+              if (-not $found) {
+                  throw 'Required short import is absent'
+              }
+          }
+
+          $record = [ordered]@{
+              schema = 1
+              role = 'windows-sdk-onecore-apiset'
+              image = $null
+              bytes = $null
+              sha256 = $null
+              machine = $null
+              symbol = $null
+              dll = $null
+              status = 'REFUSED_CONTEXT'
+          }
+          try {
+              if ($env:GITHUB_REPOSITORY -cne 'rallyxevo/windows-toolchain-preflight' -or
+                  $env:GITHUB_REPOSITORY_ID -cne '1482919643' -or
+                  $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+                  $env:GITHUB_RUN_ATTEMPT -cne '1' -or
+                  $env:GITHUB_REF -cne 'refs/heads/main' -or
+                  $env:GITHUB_WORKFLOW_REF -cne 'rallyxevo/windows-toolchain-preflight/.github/workflows/nm08-onecore-inventory.yml@refs/heads/main' -or
+                  $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$' -or
+                  $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or
+                  $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+                  $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or
+                  [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64' -or
+                  -not [BitConverter]::IsLittleEndian) {
+                  throw 'Unexpected runner context'
+              }
+
+              $record.status = 'REFUSED_IMAGE'
+              if ($env:ImageVersion -cmatch '^[0-9]{8}\.[0-9]{1,5}\.[0-9]{1,3}$') {
+                  $record.image = $env:ImageVersion
+              }
+              if ($record.image -cne '20261129.381.1' -or
+                  [Environment]::OSVersion.Version.Build -ne 20348) {
+                  throw 'Unexpected runner image'
+              }
+
+              $record.status = 'REFUSED_FILE'
+              $archive = [IO.FileInfo]::new('C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0\um\x64\OneCore_apiset.Lib')
+              if (-not $archive.Exists -or ($archive.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                  throw 'Missing or redirected SDK file'
+              }
+              for ($dir = $archive.Directory; $null -ne $dir; $dir = $dir.Parent) {
+                  if (-not $dir.Exists -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                      throw 'Missing or redirected SDK directory'
+                  }
+              }
+
+              $stream = [IO.File]::Open($archive.FullName, [IO.FileMode]::Open,
+                  [IO.FileAccess]::Read, [IO.FileShare]::Read)
+              try {
+                  $record.status = 'REFUSED_SIZE'
+                  $record.bytes = $stream.Length
+                  if ($record.bytes -ne 2205344) {
+                      throw 'Unexpected SDK file length'
+                  }
+                  $bytes = [byte[]]::new(2205344)
+                  $stream.ReadExactly($bytes, 0, $bytes.Length)
+                  if ($stream.ReadByte() -ne -1) {
+                      throw 'Unexpected SDK file extent'
+                  }
+
+                  $record.status = 'REFUSED_HASH'
+                  $record.sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+                  if ($record.sha256 -cne 'a5cd7ac559def58eaa8dace03141e84a2652628f167da89e6cc49655ff302ca3') {
+                      throw 'Unexpected SDK file digest'
+                  }
+
+                  $record.status = 'REFUSED_IMPORT'
+                  Read-CompareObjectHandlesImport $bytes
+                  $record.machine = '0x8664'
+                  $record.symbol = 'CompareObjectHandles'
+                  $record.dll = 'api-ms-win-core-handle-l1-1-0.dll'
+              } finally {
+                  $stream.Dispose()
+              }
+              $record.status = 'PASS'
+          } catch {
+              $record | ConvertTo-Json -Compress
+              exit 1
+          }
+          $record | ConvertTo-Json -Compress
