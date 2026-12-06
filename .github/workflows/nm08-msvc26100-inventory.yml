@@ -1,0 +1,137 @@
+name: NM08 MSVC 14.44 and SDK 26100 inventory
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  inventory:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Read installed toolchain metadata
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or
+              $env:GITHUB_RUN_ATTEMPT -ne '1' -or
+              $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+              $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
+              throw 'Expected one manual first-attempt GitHub-hosted Windows x64 job.'
+          }
+          if ($env:ImageVersion -ne '20261129.381.1') {
+              throw "Unexpected runner image version: $($env:ImageVersion)"
+          }
+
+          $vs = 'C:/Program Files/Microsoft Visual Studio/2022/Enterprise'
+          $sdk = 'C:/Program Files (x86)/Windows Kits/10'
+          $sdkVersion = '10.0.26100.0'
+
+          function Get-PlainItem([string]$Path) {
+              $item = Get-Item -LiteralPath $Path
+              $cursor = $item
+              while ($null -ne $cursor) {
+                  if ($cursor.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                      throw 'Unexpected reparse point in the inventory path.'
+                  }
+                  if ($cursor -is [System.IO.FileInfo]) {
+                      $cursor = $cursor.Directory
+                  } else {
+                      $cursor = $cursor.Parent
+                  }
+              }
+              return $item
+          }
+
+          $selector = Get-PlainItem "$vs/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt"
+          $vcVersion = (Get-Content -LiteralPath $selector.FullName -Raw).Trim()
+          if ($vcVersion -ne '14.44.35207') {
+              throw 'Unexpected MSVC toolset version.'
+          }
+          $vc = "VC/Tools/MSVC/$vcVersion"
+
+          $vsRoles = @(
+              'VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt'
+              'VC/Auxiliary/Build/vcvars64.bat'
+              "$vc/bin/Hostx64/x64/cl.exe"
+              "$vc/bin/Hostx64/x64/c1.dll"
+              "$vc/bin/Hostx64/x64/c2.dll"
+              "$vc/bin/Hostx64/x64/link.exe"
+              "$vc/bin/Hostx64/x64/dumpbin.exe"
+              "$vc/lib/x64/libcmt.lib"
+              "$vc/lib/x64/libvcruntime.lib"
+              "$vc/include/limits.h"
+              "$vc/include/stddef.h"
+              "$vc/include/stdint.h"
+              "$vc/include/string.h"
+              "$vc/include/wchar.h"
+          )
+          $sdkRoles = @(
+              "bin/$sdkVersion/x64/rc.exe"
+              "bin/$sdkVersion/x64/mt.exe"
+              "Lib/$sdkVersion/ucrt/x64/libucrt.lib"
+              "Lib/$sdkVersion/um/x64/Advapi32.Lib"
+              "Lib/$sdkVersion/um/x64/Bcrypt.Lib"
+              "Lib/$sdkVersion/um/x64/Kernel32.Lib"
+              "Lib/$sdkVersion/um/x64/KernelBase.Lib"
+              "Include/$sdkVersion/um/Windows.h"
+              "Include/$sdkVersion/um/bcrypt.h"
+              "Include/$sdkVersion/um/strsafe.h"
+              "Include/$sdkVersion/ucrt/corecrt.h"
+              "Include/$sdkVersion/ucrt/string.h"
+              "Include/$sdkVersion/ucrt/wchar.h"
+              "Include/$sdkVersion/shared/minwindef.h"
+              "Include/$sdkVersion/shared/winerror.h"
+              "Include/$sdkVersion/shared/ntdef.h"
+          )
+          $pinnedTools = @{
+              'cl.exe' = @{ version = '19.44.35230.0'; sha256 = 'e87e78b3ef6580b75aebda843f8a22e874612d9f766344046551399f898eb226' }
+              'link.exe' = @{ version = '14.44.35230.0'; sha256 = '49a5df25c3182a22684375b1d62a025016deffccea247894fe5ca2c85610c6a6' }
+          }
+
+          function Read-Evidence([string]$Root, [string]$Family, [string]$Role) {
+              $file = Get-PlainItem "$Root/$Role"
+              if ($file -isnot [System.IO.FileInfo] -or $file.Length -le 0) {
+                  throw "Missing file evidence for $Family/$Role"
+              }
+              $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              $version = $file.VersionInfo.FileVersion
+              $signatureStatus = $null
+              if ($pinnedTools.ContainsKey($file.Name)) {
+                  $pin = $pinnedTools[$file.Name]
+                  if ($hash -ne $pin.sha256 -or $version -ne $pin.version) {
+                      throw "Historical tool pin mismatch for $Family/$Role"
+                  }
+                  $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+                  $signatureStatus = $signature.Status.ToString()
+                  if ($signatureStatus -ne 'Valid' -or
+                      $signature.SignerCertificate.Subject -notmatch '(^|,\s*)O=Microsoft Corporation(,|$)') {
+                      throw "Microsoft signature verification failed for $Family/$Role"
+                  }
+              }
+              [ordered]@{
+                  family = $Family
+                  relativePath = $Role
+                  bytes = $file.Length
+                  fileVersion = $version
+                  sha256 = $hash
+                  authenticode = $signatureStatus
+              }
+          }
+
+          $files = @(
+              foreach ($role in $vsRoles) { Read-Evidence $vs 'MSVC' $role }
+              foreach ($role in $sdkRoles) { Read-Evidence $sdk 'SDK' $role }
+          )
+          if ($files.Count -ne 30) {
+              throw 'Unexpected inventory count.'
+          }
+          [ordered]@{
+              imageVersion = $env:ImageVersion
+              msvcVersion = $vcVersion
+              sdkDirectory = $sdkVersion
+              fileCount = $files.Count
+              files = $files
+          } | ConvertTo-Json -Depth 5 -Compress
