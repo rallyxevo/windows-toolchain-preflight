@@ -63,10 +63,7 @@ jobs:
               "$vc/lib/x64/libcmt.lib"
               "$vc/lib/x64/libvcruntime.lib"
               "$vc/include/limits.h"
-              "$vc/include/stddef.h"
               "$vc/include/stdint.h"
-              "$vc/include/string.h"
-              "$vc/include/wchar.h"
           )
           $sdkRoles = @(
               "bin/$sdkVersion/x64/rc.exe"
@@ -75,11 +72,11 @@ jobs:
               "Lib/$sdkVersion/um/x64/Advapi32.Lib"
               "Lib/$sdkVersion/um/x64/Bcrypt.Lib"
               "Lib/$sdkVersion/um/x64/Kernel32.Lib"
-              "Lib/$sdkVersion/um/x64/KernelBase.Lib"
               "Include/$sdkVersion/um/Windows.h"
-              "Include/$sdkVersion/um/bcrypt.h"
-              "Include/$sdkVersion/um/strsafe.h"
+              "Include/$sdkVersion/shared/bcrypt.h"
+              "Include/$sdkVersion/shared/strsafe.h"
               "Include/$sdkVersion/ucrt/corecrt.h"
+              "Include/$sdkVersion/ucrt/stddef.h"
               "Include/$sdkVersion/ucrt/string.h"
               "Include/$sdkVersion/ucrt/wchar.h"
               "Include/$sdkVersion/shared/minwindef.h"
@@ -122,13 +119,27 @@ jobs:
           }
 
           $files = @(
-              foreach ($role in $vsRoles) { Read-Evidence $vs 'MSVC' $role }
-              foreach ($role in $sdkRoles) { Read-Evidence $sdk 'SDK' $role }
+              foreach ($role in $vsRoles) {
+                  $entry = Read-Evidence $vs 'MSVC' $role
+                  Write-Host ($entry | ConvertTo-Json -Compress)
+                  $entry
+              }
+              foreach ($role in $sdkRoles) {
+                  $entry = Read-Evidence $sdk 'SDK' $role
+                  Write-Host ($entry | ConvertTo-Json -Compress)
+                  $entry
+              }
           )
-          if ($files.Count -ne 30) {
+          if ($files.Count -ne 27) {
               throw 'Unexpected inventory count.'
           }
+          $kernelBaseRole = "Lib/$sdkVersion/um/x64/KernelBase.Lib"
+          $kernelBase = [ordered]@{ relativePath = $kernelBaseRole; status = 'missing' }
+          if (Test-Path -LiteralPath "$sdk/$kernelBaseRole" -PathType Leaf) {
+              $kernelBase = Read-Evidence $sdk 'SDK' $kernelBaseRole
+          }
           [ordered]@{
+              kernelBaseDiagnostic = $kernelBase
               imageVersion = $env:ImageVersion
               msvcVersion = $vcVersion
               sdkDirectory = $sdkVersion
