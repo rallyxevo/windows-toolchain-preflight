@@ -36,8 +36,10 @@ jobs:
           }
 
           function Read-CompareObjectHandlesImport {
-              param([byte[]]$Bytes)
+              param([byte[]]$Bytes, [System.Collections.Specialized.OrderedDictionary]$Evidence)
 
+              $Evidence.reason = 'AR_MAGIC'
+              $Evidence.offset = 0
               $ascii = [Text.Encoding]::ASCII
               if ($ascii.GetString($Bytes, 0, 8) -cne "!<arch>`n") {
                   throw 'Invalid archive magic'
@@ -46,11 +48,14 @@ jobs:
               $offset = 8
               $found = $false
               while ($offset -lt $Bytes.Length) {
+                  $Evidence.reason = 'AR_HEADER'
+                  $Evidence.offset = $offset
                   if ($Bytes.Length - $offset -lt 60 -or
                       $Bytes[$offset + 58] -ne 0x60 -or $Bytes[$offset + 59] -ne 0x0a) {
                       throw 'Invalid archive member header'
                   }
                   $name = $ascii.GetString($Bytes, $offset, 16).TrimEnd(' ')
+                  $Evidence.reason = 'AR_SIZE'
                   $sizeText = $ascii.GetString($Bytes, $offset + 48, 10)
                   $size = 0
                   $payload = $offset + 60
@@ -62,7 +67,10 @@ jobs:
                   $end = $payload + $size
                   $offset = $end
                   if (($size -band 1) -eq 1) {
-                      if ($offset -eq $Bytes.Length -or $Bytes[$offset] -ne 0x0a) {
+                      $Evidence.reason = 'AR_PAD'
+                      $Evidence.offset = $offset
+                      # The SHA-pinned Microsoft archive uses NUL alignment bytes.
+                      if ($offset -eq $Bytes.Length -or $Bytes[$offset] -ne 0x00) {
                           throw 'Invalid archive member padding'
                       }
                       $offset++
@@ -74,16 +82,20 @@ jobs:
                       [BitConverter]::ToUInt16($Bytes, $payload + 2) -ne 0xffff) {
                       continue
                   }
+                  $Evidence.reason = 'COFF_HEADER'
+                  $Evidence.offset = $payload
                   if ($size -lt 20 -or [BitConverter]::ToUInt16($Bytes, $payload + 4) -ne 0 -or
                       [BitConverter]::ToUInt32($Bytes, $payload + 12) -ne ($size - 20)) {
                       throw 'Unsupported import member header'
                   }
+                  $Evidence.reason = 'COFF_FLAGS'
                   $flags = [BitConverter]::ToUInt16($Bytes, $payload + 18)
                   $importType = $flags -band 3
                   $nameType = ($flags -shr 2) -band 7
                   if (($flags -shr 5) -ne 0 -or $importType -gt 2 -or $nameType -gt 4) {
                       throw 'Unsupported import member flags'
                   }
+                  $Evidence.reason = 'COFF_STRINGS'
                   $cursor = $payload + 20
                   $symbol = Read-ShortImportString $Bytes ([ref]$cursor) $end
                   $dll = Read-ShortImportString $Bytes ([ref]$cursor) $end
@@ -96,20 +108,23 @@ jobs:
                   if ($symbol -cne 'CompareObjectHandles') {
                       continue
                   }
+                  $Evidence.reason = 'COFF_TARGET'
                   if ($found -or [BitConverter]::ToUInt16($Bytes, $payload + 6) -ne 0x8664 -or
-                      $importType -ne 0 -or $nameType -notin @(1, 2, 3) -or
-                      $dll -ine 'api-ms-win-core-handle-l1-1-0.dll') {
+                      $importType -ne 0 -or $nameType -ne 1 -or
+                      $dll -cne 'api-ms-win-core-handle-l1-1-0.dll') {
                       throw 'Unexpected or ambiguous target import'
                   }
                   $found = $true
               }
               if (-not $found) {
+                  $Evidence.reason = 'COFF_NOT_FOUND'
+                  $Evidence.offset = $null
                   throw 'Required short import is absent'
               }
           }
 
           $record = [ordered]@{
-              schema = 1
+              schema = 2
               role = 'windows-sdk-onecore-apiset'
               image = $null
               bytes = $null
@@ -118,6 +133,8 @@ jobs:
               symbol = $null
               dll = $null
               status = 'REFUSED_CONTEXT'
+              reason = $null
+              offset = $null
           }
           try {
               if ($env:GITHUB_REPOSITORY -cne 'rallyxevo/windows-toolchain-preflight' -or
@@ -176,7 +193,10 @@ jobs:
                   }
 
                   $record.status = 'REFUSED_IMPORT'
-                  Read-CompareObjectHandlesImport $bytes
+                  $record.reason = 'COFF_ENTRY'
+                  Read-CompareObjectHandlesImport $bytes $record
+                  $record.reason = $null
+                  $record.offset = $null
                   $record.machine = '0x8664'
                   $record.symbol = 'CompareObjectHandles'
                   $record.dll = 'api-ms-win-core-handle-l1-1-0.dll'
